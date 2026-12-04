@@ -1,5 +1,18 @@
 # mongofake
 
+> [!WARNING]
+> **AI-generated code.** The code, tests and documentation in this repository
+> were written by an AI model under the direction of the best and greatest
+> human maintainer.
+>
+> - It is checked only by its own test suite, which is AI-written as well.
+> - MongoDB behaviour is re-implemented, not verified against a real server,
+    >   so results can differ from MongoDB in ways the tests do not cover.
+> - Use it for tests only, review the code before you depend on it, and confirm
+    >   behaviour that matters to you against a real MongoDB instance.
+>
+> It is provided "as is", without warranty of any kind (see [LICENSE](LICENSE)).
+
 An in-memory deployment for the [MongoDB Go driver v2](https://github.com/mongodb/mongo-go-driver).
 It gives you a real `*mongo.Client` whose commands run against documents held in
 memory. No server, no container and no socket are involved.
