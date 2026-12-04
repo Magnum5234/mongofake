@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "latest" catches breaking changes in the driver's unstable x/ packages.
+        driver: [pinned, latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Use latest driver
+        if: matrix.driver == 'latest'
+        run: go get go.mongodb.org/mongo-driver/v2@latest && go mod tidy
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet -composites=false ./...
+      - name: Test
+        run: go test -race -count=1 ./...
