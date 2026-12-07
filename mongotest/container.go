@@ -1,23 +1,31 @@
 package mongotest
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 )
 
-// DefaultImage is the image Main starts.
+// DefaultImage is the image Main and StartContainer start unless an Option says otherwise.
 const DefaultImage = "mongo:7"
 
 const startupTimeout = 2 * time.Minute
@@ -32,16 +40,37 @@ var containerURI string
 const healthcheck = `try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27017'}]}) }
 quit(db.hello().isWritablePrimary ? 0 : 1)`
 
-// Main is meant for TestMain. Unless -short is set, it starts a container with
-// DefaultImage, runs the tests and stops the container. It returns the exit code.
-func Main(m *testing.M) int {
+// Option configures the container started by Main or StartContainer.
+type Option func(*config)
+
+type config struct {
+	image      string
+	buildDir   string
+	dockerfile string
+}
+
+// WithImage starts image instead of DefaultImage, e.g. "mongo:8.0".
+// Like the official images, it must contain mongosh and accept mongod flags as arguments.
+func WithImage(image string) Option {
+	return func(c *config) { c.image = image }
+}
+
+// WithBuild builds the image from the build context in dir and starts it.
+// dockerfile is relative to dir; empty means "Dockerfile". The image needs what WithImage describes.
+func WithBuild(dir, dockerfile string) Option {
+	return func(c *config) { c.buildDir, c.dockerfile = dir, dockerfile }
+}
+
+// Main is meant for TestMain. Unless -short is set, it starts a container (by default
+// from DefaultImage), runs the tests and stops the container. It returns the exit code.
+func Main(m *testing.M, opts ...Option) int {
 	flag.Parse() // testing.Short needs parsed flags
 	if testing.Short() {
 		return m.Run()
 	}
 
 	ctx := context.Background()
-	c, err := StartContainer(ctx, DefaultImage)
+	c, err := StartContainer(ctx, opts...)
 	if err != nil {
 		log.Printf("mongotest: %v", err)
 		return 1
@@ -66,15 +95,20 @@ type Container struct {
 	id     string
 }
 
-// StartContainer starts a container from image and waits until its healthcheck passes.
-// The image is pulled only if it is missing.
-func StartContainer(ctx context.Context, image string) (*Container, error) {
+// StartContainer starts a container (by default from DefaultImage) and waits until its
+// healthcheck passes. An image is pulled only if it is missing locally.
+func StartContainer(ctx context.Context, opts ...Option) (*Container, error) {
+	cfg := config{image: DefaultImage}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	docker, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("create docker client: %w", err)
 	}
 	c := &Container{docker: docker}
-	if err := c.start(ctx, image); err != nil {
+	if err := c.start(ctx, cfg); err != nil {
 		return nil, errors.Join(err, c.Stop(ctx))
 	}
 	return c, nil
@@ -96,8 +130,14 @@ func (c *Container) Stop(ctx context.Context) error {
 }
 
 // start creates and starts the container; c.id is set once it runs.
-func (c *Container) start(ctx context.Context, image string) error {
-	if err := c.ensureImage(ctx, image); err != nil {
+func (c *Container) start(ctx context.Context, cfg config) error {
+	image := cfg.image
+	if cfg.buildDir != "" {
+		var err error
+		if image, err = c.buildImage(ctx, cfg.buildDir, cfg.dockerfile); err != nil {
+			return err
+		}
+	} else if err := c.ensureImage(ctx, image); err != nil {
 		return err
 	}
 
@@ -164,6 +204,54 @@ func (c *Container) ensureImage(ctx context.Context, image string) error {
 		return fmt.Errorf("pull image: %w", err)
 	}
 	return nil
+}
+
+// buildImage builds the context in dir and returns the image tag, which is derived from
+// dir and dockerfile so that rebuilds replace the previous image.
+func (c *Container) buildImage(ctx context.Context, dir, dockerfile string) (tag string, err error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("build image: %w", err)
+	}
+	sum := sha256.Sum256([]byte(abs + "\x00" + dockerfile))
+	tag = fmt.Sprintf("mongotest-build:%x", sum[:6])
+
+	var buildContext bytes.Buffer
+	tw := tar.NewWriter(&buildContext)
+	if err := tw.AddFS(os.DirFS(abs)); err != nil {
+		return "", fmt.Errorf("build image: pack %s: %w", dir, err)
+	}
+	if err := tw.Close(); err != nil {
+		return "", fmt.Errorf("build image: pack %s: %w", dir, err)
+	}
+
+	res, err := c.docker.ImageBuild(ctx, &buildContext, client.ImageBuildOptions{
+		Tags:       []string{tag},
+		Dockerfile: dockerfile,
+		Remove:     true,
+	})
+	if err != nil {
+		return "", fmt.Errorf("build image: %w", err)
+	}
+	defer func() {
+		if closeErr := res.Body.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("build image: %w", closeErr)
+		}
+	}()
+
+	// The build reports failures in its output stream, not as an HTTP error.
+	dec := json.NewDecoder(res.Body)
+	for {
+		var msg jsonstream.Message
+		if err := dec.Decode(&msg); errors.Is(err, io.EOF) {
+			return tag, nil
+		} else if err != nil {
+			return "", fmt.Errorf("build image: read output: %w", err)
+		}
+		if msg.Error != nil {
+			return "", fmt.Errorf("build image: %s", msg.Error.Message)
+		}
+	}
 }
 
 // waitHealthy polls the container until Docker reports it healthy.

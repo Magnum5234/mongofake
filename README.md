@@ -83,6 +83,16 @@ func TestRepository(t *testing.T) {
 }
 ```
 
+`Main` starts `mongotest.DefaultImage` unless options say otherwise:
+
+```go
+mongotest.Main(m, mongotest.WithImage("mongo:8.0"))
+mongotest.Main(m, mongotest.WithBuild("testdata/mongo", "")) // builds testdata/mongo/Dockerfile
+```
+
+A custom image must, like the official ones, contain `mongosh` and accept
+`mongod` flags as arguments.
+
 Each backend gets a database of its own. Use `mongotest.InsertExtJSON` for
 Extended JSON fixtures, and a type assertion to `*mongotest.Fake` for checks
 that only apply to the fake.
