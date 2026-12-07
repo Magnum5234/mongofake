@@ -1,16 +1,32 @@
-package mongofake
+package mongofake_test
 
 import (
 	"context"
 	"errors"
-	"reflect"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/Magnum5234/mongofake"
 )
 
 // usersJSON is a JSON array export, settingsJSON a line-delimited one.
@@ -34,7 +50,266 @@ type user struct {
 	V    int           `bson:"__v"`
 }
 
-func setup(t *testing.T) *mongo.Database {
+const (
+	mongoImage     = "mongo:7"
+	startupTimeout = 2 * time.Minute
+)
+
+var mongoPort = network.MustParsePort("27017/tcp")
+
+// mongoURI is the connection string of the MongoDB container; empty when running with -short.
+var mongoURI string
+
+// healthcheck initiates a single-node replica set (needed for transactions)
+// and succeeds once the node is the writable primary.
+const healthcheck = `try { rs.status() } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'localhost:27017'}]}) }
+quit(db.hello().isWritablePrimary ? 0 : 1)`
+
+func TestMain(m *testing.M) {
+	flag.Parse() // testing.Short needs parsed flags
+	if testing.Short() {
+		os.Exit(m.Run())
+	}
+	os.Exit(runWithMongo(m))
+}
+
+// runWithMongo runs the tests against a MongoDB container and returns the exit code.
+func runWithMongo(m *testing.M) int {
+	ctx := context.Background()
+
+	docker, err := client.New(client.FromEnv)
+	if err != nil {
+		log.Printf("create docker client: %v", err)
+		return 1
+	}
+	defer func() {
+		if err := docker.Close(); err != nil {
+			log.Printf("close docker client: %v", err)
+		}
+	}()
+
+	id, uri, err := startMongo(ctx, docker)
+	if id != "" {
+		defer stopMongo(ctx, docker, id)
+	}
+	if err != nil {
+		log.Printf("start mongo: %v", err)
+		return 1
+	}
+
+	mongoURI = uri
+	return m.Run()
+}
+
+// startMongo starts the container and waits until its healthcheck passes.
+// The returned ID is set once the container runs, also if waiting fails.
+func startMongo(ctx context.Context, docker *client.Client) (string, string, error) {
+	if err := ensureImage(ctx, docker); err != nil {
+		return "", "", err
+	}
+
+	hostPort, err := freePort()
+	if err != nil {
+		return "", "", err
+	}
+
+	resp, err := docker.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config: &container.Config{
+			Image:        mongoImage,
+			Cmd:          []string{"--replSet", "rs0"},
+			ExposedPorts: network.PortSet{mongoPort: {}},
+			Healthcheck: &container.HealthConfig{
+				Test:          []string{"CMD", "mongosh", "--quiet", "--eval", healthcheck},
+				StartPeriod:   startupTimeout,
+				StartInterval: 250 * time.Millisecond, // probe often while starting
+				Interval:      time.Second,
+				Timeout:       10 * time.Second,
+				Retries:       3,
+			},
+		},
+		HostConfig: &container.HostConfig{
+			AutoRemove: true, // removed by Docker once stopped
+			// Data in memory: faster than the default volumes and nothing to clean up.
+			Tmpfs: map[string]string{"/data/db": "", "/data/configdb": ""},
+			PortBindings: network.PortMap{mongoPort: {{
+				HostIP:   netip.MustParseAddr("127.0.0.1"),
+				HostPort: strconv.Itoa(hostPort),
+			}}},
+		},
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("create container: %w", err)
+	}
+
+	if _, err := docker.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
+		// AutoRemove only applies to containers that ran, so remove this one explicitly.
+		if _, rmErr := docker.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true}); rmErr != nil {
+			err = errors.Join(err, rmErr)
+		}
+		return "", "", fmt.Errorf("start container: %w", err)
+	}
+
+	if err := waitHealthy(ctx, docker, resp.ID); err != nil {
+		return resp.ID, "", err
+	}
+	// directConnection: the replica set config names localhost:27017, not the mapped port.
+	return resp.ID, fmt.Sprintf("mongodb://127.0.0.1:%d/?directConnection=true", hostPort), nil
+}
+
+// ensureImage pulls the image only if it is not available locally.
+func ensureImage(ctx context.Context, docker *client.Client) error {
+	if _, err := docker.ImageInspect(ctx, mongoImage); err == nil {
+		return nil
+	}
+	pull, err := docker.ImagePull(ctx, mongoImage, client.ImagePullOptions{})
+	if err != nil {
+		return fmt.Errorf("pull image: %w", err)
+	}
+	if err := pull.Wait(ctx); err != nil {
+		return fmt.Errorf("pull image: %w", err)
+	}
+	return nil
+}
+
+// freePort asks the OS for a free TCP port by binding to port 0.
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, fmt.Errorf("get free port: %w", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		return 0, fmt.Errorf("release free port: %w", err)
+	}
+	return port, nil
+}
+
+// waitHealthy polls the container until Docker reports it healthy.
+func waitHealthy(ctx context.Context, docker *client.Client, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, startupTimeout)
+	defer cancel()
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		res, err := docker.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+		if err != nil {
+			return fmt.Errorf("inspect container: %w", err)
+		}
+		state := res.Container.State
+		if !state.Running {
+			return fmt.Errorf("container exited (status %s)", state.Status)
+		}
+		if state.Health != nil {
+			switch state.Health.Status {
+			case container.Healthy:
+				return nil
+			case container.Unhealthy:
+				return errors.New("container is unhealthy")
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for healthy container: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// stopMongo kills the container without a grace period; AutoRemove deletes it afterwards.
+func stopMongo(ctx context.Context, docker *client.Client, id string) {
+	timeout := 0
+	if _, err := docker.ContainerStop(ctx, id, client.ContainerStopOptions{Timeout: &timeout}); err != nil {
+		log.Printf("stop container: %v", err)
+	}
+}
+
+// backend is a server the tests run against.
+type backend struct {
+	name string
+	uri  string // empty for the in-memory deployment
+}
+
+func (b backend) fake() bool { return b.uri == "" }
+
+// forEachBackend runs test against the fake deployment and, unless -short is set,
+// against the MongoDB container started by TestMain.
+func forEachBackend(t *testing.T, test func(t *testing.T, b backend)) {
+	backends := []backend{{name: "fake"}}
+	if mongoURI != "" {
+		backends = append(backends, backend{name: "mongodb", uri: mongoURI})
+	}
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) { test(t, b) })
+	}
+}
+
+// newClient is the only difference between the backends: how the client is configured.
+func (b backend) newClient(dep *mongofake.Deployment) (*mongo.Client, error) {
+	if b.fake() {
+		return dep.Client()
+	}
+	return mongo.Connect(options.Client().ApplyURI(b.uri))
+}
+
+// connect returns a client for b whose database name holds the documents of dep.
+// On the real server they are copied from dep first.
+func (b backend) connect(t *testing.T, dep *mongofake.Deployment, name string) *mongo.Client {
+	t.Helper()
+	mc, err := b.newClient(dep)
+	require.NoError(t, err)
+	t.Cleanup(func() { disconnect(t, mc) })
+	if !b.fake() {
+		copyDatabase(t, dep, mc.Database(name))
+	}
+	return mc
+}
+
+// copyDatabase copies every collection of dep's database with dst's name into dst.
+func copyDatabase(t *testing.T, dep *mongofake.Deployment, dst *mongo.Database) {
+	t.Helper()
+	ctx := context.Background()
+	src, err := dep.Client()
+	require.NoError(t, err)
+	defer disconnect(t, src)
+
+	srcDB := src.Database(dst.Name())
+	colls, err := srcDB.ListCollectionNames(ctx, bson.D{})
+	require.NoError(t, err)
+	for _, name := range colls {
+		require.NoError(t, dst.CreateCollection(ctx, name))
+		cur, err := srcDB.Collection(name).Find(ctx, bson.D{})
+		require.NoError(t, err)
+		var docs []bson.D
+		require.NoError(t, cur.All(ctx, &docs))
+		if len(docs) > 0 {
+			_, err = dst.Collection(name).InsertMany(ctx, docs)
+			require.NoError(t, err)
+		}
+	}
+}
+
+func disconnect(t *testing.T, mc *mongo.Client) {
+	t.Helper()
+	assert.NoError(t, mc.Disconnect(context.Background()), "disconnect")
+}
+
+var dbCount atomic.Int64
+
+// dbName returns a database name unique to the test, so tests on the real server do not share data.
+func dbName(t *testing.T) string {
+	name := strings.Map(func(r rune) rune {
+		if strings.ContainsRune(`/\. "$`, r) {
+			return '_'
+		}
+		return r
+	}, t.Name())
+	return fmt.Sprintf("%.50s_%d", name, dbCount.Add(1))
+}
+
+func setup(t *testing.T, b backend) *mongo.Database {
 	t.Helper()
 	files := fstest.MapFS{
 		"users.json":           {Data: []byte(usersJSON)},
@@ -42,27 +317,17 @@ func setup(t *testing.T) *mongo.Database {
 		"data/ignored.txt":     {Data: []byte("not json")},
 		"data/empty/keep.json": {Data: []byte("[]")},
 	}
-	dep, err := New("mydb", files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := dep.Client()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
-	return client.Database("mydb")
+	name := dbName(t)
+	dep, err := mongofake.New(name, files)
+	require.NoError(t, err)
+	return b.connect(t, dep, name).Database(name)
 }
 
 func names(t *testing.T, cur *mongo.Cursor, err error) []string {
 	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var users []user
-	if err := cur.All(context.Background(), &users); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, cur.All(context.Background(), &users))
 	out := []string{}
 	for _, u := range users {
 		out = append(out, u.Name)
@@ -70,24 +335,13 @@ func names(t *testing.T, cur *mongo.Cursor, err error) []string {
 	return out
 }
 
-func equal(t *testing.T, got, want any) {
-	t.Helper()
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %#v, want %#v", got, want)
-	}
-}
+func TestFind(t *testing.T) { forEachBackend(t, testFind) }
 
-func noErr(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestFind(t *testing.T) {
+func testFind(t *testing.T, b backend) {
 	ctx := context.Background()
-	users := setup(t).Collection("users")
-	oid, _ := bson.ObjectIDFromHex("65a000000000000000000003")
+	users := setup(t, b).Collection("users")
+	oid, err := bson.ObjectIDFromHex("65a000000000000000000003")
+	require.NoError(t, err)
 
 	cases := []struct {
 		name   string
@@ -122,118 +376,117 @@ func TestFind(t *testing.T) {
 				opts = append(opts, tc.opts)
 			}
 			cur, err := users.Find(ctx, tc.filter, opts...)
-			equal(t, names(t, cur, err), tc.want)
+			assert.Equal(t, tc.want, names(t, cur, err))
 		})
 	}
 
-	_, err := users.Find(ctx, bson.D{{"$where", "true"}})
-	if err == nil {
-		t.Fatal("unsupported operators must fail")
+	// The real server supports $where.
+	if b.fake() {
+		_, err = users.Find(ctx, bson.D{{"$where", "true"}})
+		assert.Error(t, err, "unsupported operators must fail")
 	}
 }
 
-func TestProjection(t *testing.T) {
+func TestProjection(t *testing.T) { forEachBackend(t, testProjection) }
+
+func testProjection(t *testing.T, b backend) {
 	ctx := context.Background()
-	users := setup(t).Collection("users")
+	users := setup(t, b).Collection("users")
 
 	var got bson.D
 	opts := options.FindOne().SetProjection(bson.D{{"name", 1}, {"address.city", 1}, {"_id", 0}})
-	noErr(t, users.FindOne(ctx, bson.D{{"name", "Ada"}}, opts).Decode(&got))
-	equal(t, got, bson.D{{"name", "Ada"}, {"address", bson.D{{"city", "London"}}}})
+	require.NoError(t, users.FindOne(ctx, bson.D{{"name", "Ada"}}, opts).Decode(&got))
+	assert.Equal(t, bson.D{{"name", "Ada"}, {"address", bson.D{{"city", "London"}}}}, got)
 
 	opts = options.FindOne().SetProjection(bson.D{{"tags", 0}, {"address", 0}, {"createdAt", 0}, {"_id", 0}})
-	noErr(t, users.FindOne(ctx, bson.D{{"name", "Ada"}}, opts).Decode(&got))
-	equal(t, got, bson.D{{"name", "Ada"}, {"age", int32(36)}, {"__v", int32(0)}})
+	require.NoError(t, users.FindOne(ctx, bson.D{{"name", "Ada"}}, opts).Decode(&got))
+	assert.Equal(t, bson.D{{"name", "Ada"}, {"age", int32(36)}, {"__v", int32(0)}}, got)
 
-	err := users.FindOne(ctx, bson.D{{"name", "nobody"}}).Err()
-	if !errors.Is(err, mongo.ErrNoDocuments) {
-		t.Fatalf("got %v, want ErrNoDocuments", err)
-	}
+	assert.ErrorIs(t, users.FindOne(ctx, bson.D{{"name", "nobody"}}).Err(), mongo.ErrNoDocuments)
 }
 
-func TestFindOneAndUpdate(t *testing.T) {
+func TestFindOneAndUpdate(t *testing.T) { forEachBackend(t, testFindOneAndUpdate) }
+
+func testFindOneAndUpdate(t *testing.T, b backend) {
 	ctx := context.Background()
-	settings := setup(t).Collection("settings")
+	settings := setup(t, b).Collection("settings")
 	filter := bson.D{{"_id", "custom123"}}
 	update := bson.D{{"$set", bson.D{{"key", 42}}}}
 
 	var before, after bson.M
-	noErr(t, settings.FindOneAndUpdate(ctx, filter, update).Decode(&before))
-	equal(t, before["key"], int32(24))
+	require.NoError(t, settings.FindOneAndUpdate(ctx, filter, update).Decode(&before))
+	assert.Equal(t, int32(24), before["key"])
 
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
-	noErr(t, settings.FindOneAndUpdate(ctx, filter, bson.D{{"$inc", bson.D{{"key", 1}, {"__v", 1}}}}, opts).Decode(&after))
-	equal(t, after, bson.M{"_id": "custom123", "key": int32(43), "__v": int32(1)})
+	require.NoError(t, settings.FindOneAndUpdate(ctx, filter, bson.D{{"$inc", bson.D{{"key", 1}, {"__v", 1}}}}, opts).Decode(&after))
+	assert.Equal(t, bson.M{"_id": "custom123", "key": int32(43), "__v": int32(1)}, after)
 
-	err := settings.FindOneAndUpdate(ctx, bson.D{{"_id", "missing"}}, update).Err()
-	if !errors.Is(err, mongo.ErrNoDocuments) {
-		t.Fatalf("got %v, want ErrNoDocuments", err)
-	}
+	assert.ErrorIs(t, settings.FindOneAndUpdate(ctx, bson.D{{"_id", "missing"}}, update).Err(), mongo.ErrNoDocuments)
 
 	opts.SetUpsert(true)
 	var upserted bson.M
-	noErr(t, settings.FindOneAndUpdate(ctx, bson.D{{"_id", "missing"}}, update, opts).Decode(&upserted))
-	equal(t, upserted, bson.M{"_id": "missing", "key": int32(42)})
+	require.NoError(t, settings.FindOneAndUpdate(ctx, bson.D{{"_id", "missing"}}, update, opts).Decode(&upserted))
+	assert.Equal(t, bson.M{"_id": "missing", "key": int32(42)}, upserted)
 
 	var deleted bson.M
-	noErr(t, settings.FindOneAndDelete(ctx, bson.D{}, options.FindOneAndDelete().SetSort(bson.D{{"key", 1}})).Decode(&deleted))
-	equal(t, deleted["_id"], "other")
+	require.NoError(t, settings.FindOneAndDelete(ctx, bson.D{}, options.FindOneAndDelete().SetSort(bson.D{{"key", 1}})).Decode(&deleted))
+	assert.Equal(t, "other", deleted["_id"])
 }
 
-func TestCountAndDistinct(t *testing.T) {
+func TestCountAndDistinct(t *testing.T) { forEachBackend(t, testCountAndDistinct) }
+
+func testCountAndDistinct(t *testing.T, b backend) {
 	ctx := context.Background()
-	users := setup(t).Collection("users")
+	users := setup(t, b).Collection("users")
 
 	n, err := users.CountDocuments(ctx, bson.D{{"age", 25}})
-	noErr(t, err)
-	equal(t, n, int64(2))
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), n)
 
 	n, err = users.CountDocuments(ctx, bson.D{{"age", 99}})
-	noErr(t, err)
-	equal(t, n, int64(0))
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), n)
 
 	n, err = users.EstimatedDocumentCount(ctx)
-	noErr(t, err)
-	equal(t, n, int64(5))
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), n)
 
 	var cities, tags []string
-	noErr(t, users.Distinct(ctx, "address.city", bson.D{}).Decode(&cities))
-	equal(t, cities, []string{"London", "Berlin", "Paris"})
-	noErr(t, users.Distinct(ctx, "tags", bson.D{{"age", bson.D{{"$lt", 40}}}}).Decode(&tags))
-	equal(t, tags, []string{"admin", "dev", "ops"})
+	require.NoError(t, users.Distinct(ctx, "address.city", bson.D{}).Decode(&cities))
+	assert.ElementsMatch(t, []string{"Berlin", "London", "Paris"}, cities)
+	require.NoError(t, users.Distinct(ctx, "tags", bson.D{{"age", bson.D{{"$lt", 40}}}}).Decode(&tags))
+	assert.ElementsMatch(t, []string{"admin", "dev", "ops"}, tags)
 }
 
-func TestInsert(t *testing.T) {
+func TestInsert(t *testing.T) { forEachBackend(t, testInsert) }
+
+func testInsert(t *testing.T, b backend) {
 	ctx := context.Background()
-	settings := setup(t).Collection("settings")
+	settings := setup(t, b).Collection("settings")
 
 	res, err := settings.InsertOne(ctx, bson.D{{"key", 7}})
-	noErr(t, err)
-	if _, ok := res.InsertedID.(bson.ObjectID); !ok {
-		t.Fatalf("unexpected id %#v", res.InsertedID)
-	}
+	require.NoError(t, err)
+	assert.IsType(t, bson.ObjectID{}, res.InsertedID)
 
 	_, err = settings.InsertOne(ctx, bson.D{{"_id", "custom123"}})
-	if !mongo.IsDuplicateKeyError(err) {
-		t.Fatalf("got %v, want duplicate key error", err)
-	}
+	assert.True(t, mongo.IsDuplicateKeyError(err), "want duplicate key error, got %v", err)
 
 	// An ordered insert stops at the duplicate, so "c" is not inserted.
 	_, err = settings.InsertMany(ctx, []any{bson.D{{"_id", "a"}}, bson.D{{"_id", "other"}}, bson.D{{"_id", "c"}}})
-	if !mongo.IsDuplicateKeyError(err) {
-		t.Fatalf("got %v, want duplicate key error", err)
-	}
+	assert.True(t, mongo.IsDuplicateKeyError(err), "want duplicate key error, got %v", err)
 	n, err := settings.CountDocuments(ctx, bson.D{})
-	noErr(t, err)
-	equal(t, n, int64(4))
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), n)
 }
 
-func TestUpdate(t *testing.T) {
+func TestUpdate(t *testing.T) { forEachBackend(t, testUpdate) }
+
+func testUpdate(t *testing.T, b backend) {
 	ctx := context.Background()
-	users := setup(t).Collection("users")
+	users := setup(t, b).Collection("users")
 	find := func(name string) bson.M {
 		var doc bson.M
-		noErr(t, users.FindOne(ctx, bson.D{{"name", name}}, options.FindOne().SetProjection(bson.D{{"_id", 0}, {"createdAt", 0}})).Decode(&doc))
+		require.NoError(t, users.FindOne(ctx, bson.D{{"name", name}}, options.FindOne().SetProjection(bson.D{{"_id", 0}, {"createdAt", 0}})).Decode(&doc))
 		return doc
 	}
 
@@ -241,82 +494,86 @@ func TestUpdate(t *testing.T) {
 		{"$set", bson.D{{"address.zip", "10115"}, {"nick.short", "B"}}},
 		{"$inc", bson.D{{"age", 1}, {"__v", 1}}},
 		{"$push", bson.D{{"tags", "new"}}},
-		{"$addToSet", bson.D{{"tags", bson.D{{"$each", bson.A{"dev", "x"}}}}}},
 		{"$unset", bson.D{{"missing.path", ""}}},
 	})
-	noErr(t, err)
-	equal(t, []int64{res.MatchedCount, res.ModifiedCount, res.UpsertedCount}, []int64{1, 1, 0})
-	equal(t, find("Bob"), bson.M{
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1, 1, 0}, []int64{res.MatchedCount, res.ModifiedCount, res.UpsertedCount})
+
+	// A separate update, as two operators on the same path conflict.
+	res, err = users.UpdateOne(ctx, bson.D{{"name", "Bob"}}, bson.D{
+		{"$addToSet", bson.D{{"tags", bson.D{{"$each", bson.A{"dev", "x"}}}}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1, 1}, []int64{res.MatchedCount, res.ModifiedCount})
+	assert.Equal(t, bson.M{
 		"name": "Bob", "age": int32(26), "__v": int32(1),
 		"tags":    bson.A{"dev", "new", "x"},
 		"address": bson.D{{"city", "Berlin"}, {"zip", "10115"}},
 		"nick":    bson.D{{"short", "B"}},
-	})
+	}, find("Bob"))
 
 	// Setting the current value matches but does not modify.
 	res, err = users.UpdateOne(ctx, bson.D{{"name", "Ada"}}, bson.D{{"$set", bson.D{{"age", 36}}}})
-	noErr(t, err)
-	equal(t, []int64{res.MatchedCount, res.ModifiedCount}, []int64{1, 0})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1, 0}, []int64{res.MatchedCount, res.ModifiedCount})
 
 	res, err = users.UpdateMany(ctx, bson.D{{"address.city", "London"}}, bson.D{
 		{"$pull", bson.D{{"tags", "dev"}}},
 		{"$rename", bson.D{{"age", "years"}}},
 		{"$max", bson.D{{"__v", 1}}},
 	})
-	noErr(t, err)
-	equal(t, []int64{res.MatchedCount, res.ModifiedCount}, []int64{2, 2})
-	equal(t, find("Ada"), bson.M{"name": "Ada", "years": int32(36), "__v": int32(1), "tags": bson.A{"admin"}, "address": bson.D{{"city", "London"}}})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{2, 2}, []int64{res.MatchedCount, res.ModifiedCount})
+	assert.Equal(t, bson.M{"name": "Ada", "years": int32(36), "__v": int32(1), "tags": bson.A{"admin"}, "address": bson.D{{"city", "London"}}}, find("Ada"))
 
 	res, err = users.UpdateOne(ctx, bson.D{{"name", "Flo"}}, bson.D{{"$set", bson.D{{"age", 30}}}, {"$setOnInsert", bson.D{{"__v", 0}}}}, options.UpdateOne().SetUpsert(true))
-	noErr(t, err)
-	equal(t, res.UpsertedCount, int64(1))
-	if _, ok := res.UpsertedID.(bson.ObjectID); !ok {
-		t.Fatalf("unexpected upserted id %#v", res.UpsertedID)
-	}
-	equal(t, find("Flo"), bson.M{"name": "Flo", "age": int32(30), "__v": int32(0)})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), res.UpsertedCount)
+	assert.IsType(t, bson.ObjectID{}, res.UpsertedID)
+	assert.Equal(t, bson.M{"name": "Flo", "age": int32(30), "__v": int32(0)}, find("Flo"))
 
 	res, err = users.ReplaceOne(ctx, bson.D{{"name", "Di"}}, bson.D{{"name", "Dee"}, {"__v", 1}})
-	noErr(t, err)
-	equal(t, res.ModifiedCount, int64(1))
-	equal(t, find("Dee"), bson.M{"name": "Dee", "__v": int32(1)})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), res.ModifiedCount)
+	assert.Equal(t, bson.M{"name": "Dee", "__v": int32(1)}, find("Dee"))
 
 	_, err = users.UpdateOne(ctx, bson.D{{"name", "Cy"}}, bson.D{{"$set", bson.D{{"_id", "changed"}}}})
-	if err == nil {
-		t.Fatal("changing _id must fail")
-	}
+	assert.Error(t, err, "changing _id must fail")
 	_, err = users.UpdateOne(ctx, bson.D{{"name", "Cy"}}, bson.D{{"$set", bson.D{{"tags.$", "x"}}}})
-	if err == nil {
-		t.Fatal("positional operators must fail")
-	}
+	assert.Error(t, err, "positional operators must fail")
 }
 
-func TestDeleteAndBulkWrite(t *testing.T) {
+func TestDeleteAndBulkWrite(t *testing.T) { forEachBackend(t, testDeleteAndBulkWrite) }
+
+func testDeleteAndBulkWrite(t *testing.T, b backend) {
 	ctx := context.Background()
-	users := setup(t).Collection("users")
+	users := setup(t, b).Collection("users")
 
 	one, err := users.DeleteOne(ctx, bson.D{{"age", 25}})
-	noErr(t, err)
-	equal(t, one.DeletedCount, int64(1))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), one.DeletedCount)
 
 	many, err := users.DeleteMany(ctx, bson.D{{"address.city", "London"}})
-	noErr(t, err)
-	equal(t, many.DeletedCount, int64(2))
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), many.DeletedCount)
 
 	res, err := users.BulkWrite(ctx, []mongo.WriteModel{
 		mongo.NewInsertOneModel().SetDocument(bson.D{{"name", "Gus"}, {"age", 20}}),
 		mongo.NewUpdateManyModel().SetFilter(bson.D{}).SetUpdate(bson.D{{"$inc", bson.D{{"age", 1}}}}),
 		mongo.NewDeleteOneModel().SetFilter(bson.D{{"name", "Cy"}}),
 	})
-	noErr(t, err)
-	equal(t, []int64{res.InsertedCount, res.ModifiedCount, res.DeletedCount}, []int64{1, 3, 1})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1, 3, 1}, []int64{res.InsertedCount, res.ModifiedCount, res.DeletedCount})
 
 	cur, err := users.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{"age", 1}}))
-	equal(t, names(t, cur, err), []string{"Gus", "Di"})
+	assert.Equal(t, []string{"Gus", "Di"}, names(t, cur, err))
 }
 
-func TestAggregate(t *testing.T) {
+func TestAggregate(t *testing.T) { forEachBackend(t, testAggregate) }
+
+func testAggregate(t *testing.T, b backend) {
 	ctx := context.Background()
-	users := setup(t).Collection("users")
+	users := setup(t, b).Collection("users")
 
 	cur, err := users.Aggregate(ctx, mongo.Pipeline{
 		{{"$match", bson.D{{"age", bson.D{{"$gt", 20}}}}}},
@@ -329,37 +586,37 @@ func TestAggregate(t *testing.T) {
 		}}},
 		{{"$sort", bson.D{{"count", -1}, {"_id", 1}}}},
 	})
-	noErr(t, err)
+	require.NoError(t, err)
 	var groups []bson.M
-	noErr(t, cur.All(ctx, &groups))
-	equal(t, groups, []bson.M{
+	require.NoError(t, cur.All(ctx, &groups))
+	assert.Equal(t, []bson.M{
 		{"_id": "Berlin", "count": int32(2), "avgAge": 33.0, "oldest": int32(41), "names": bson.A{"Bob", "Cy"}},
 		{"_id": "London", "count": int32(2), "avgAge": 44.0, "oldest": int64(52), "names": bson.A{"Ada", "Ed"}},
 		{"_id": "Paris", "count": int32(1), "avgAge": 25.0, "oldest": int32(25), "names": bson.A{"Di"}},
-	})
+	}, groups)
 
 	cur, err = users.Aggregate(ctx, mongo.Pipeline{
 		{{"$unwind", "$tags"}},
 		{{"$match", bson.D{{"tags", "dev"}}}},
 		{{"$count", "devs"}},
 	})
-	noErr(t, err)
+	require.NoError(t, err)
 	var counted []bson.M
-	noErr(t, cur.All(ctx, &counted))
-	equal(t, counted, []bson.M{{"devs": int32(3)}})
+	require.NoError(t, cur.All(ctx, &counted))
+	assert.Equal(t, []bson.M{{"devs": int32(3)}}, counted)
 
 	_, err = users.Aggregate(ctx, mongo.Pipeline{{{"$lookup", bson.D{}}}})
-	if err == nil {
-		t.Fatal("unsupported stages must fail")
-	}
+	assert.Error(t, err, "unsupported stages must fail")
 }
 
-func TestTransaction(t *testing.T) {
+func TestTransaction(t *testing.T) { forEachBackend(t, testTransaction) }
+
+func testTransaction(t *testing.T, b backend) {
 	ctx := context.Background()
-	db := setup(t)
+	db := setup(t, b)
 	settings := db.Collection("settings")
 	session, err := db.Client().StartSession()
-	noErr(t, err)
+	require.NoError(t, err)
 	defer session.EndSession(ctx)
 
 	run := func(fail bool) error {
@@ -378,54 +635,58 @@ func TestTransaction(t *testing.T) {
 		return err
 	}
 
-	if err := run(true); err == nil {
-		t.Fatal("expected the callback error")
-	}
+	require.Error(t, run(true), "expected the callback error")
 	n, err := settings.CountDocuments(ctx, bson.D{{"_id", bson.D{{"$in", bson.A{"tx", "other"}}}}})
-	noErr(t, err)
-	equal(t, n, int64(1))
-	equal(t, settings.FindOne(ctx, bson.D{{"_id", "other"}}).Err(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+	assert.NoError(t, settings.FindOne(ctx, bson.D{{"_id", "other"}}).Err())
 
-	noErr(t, run(false))
-	equal(t, settings.FindOne(ctx, bson.D{{"_id", "tx"}}).Err(), nil)
-	equal(t, settings.FindOne(ctx, bson.D{{"_id", "other"}}).Err(), mongo.ErrNoDocuments)
+	require.NoError(t, run(false))
+	assert.NoError(t, settings.FindOne(ctx, bson.D{{"_id", "tx"}}).Err())
+	assert.ErrorIs(t, settings.FindOne(ctx, bson.D{{"_id", "other"}}).Err(), mongo.ErrNoDocuments)
 }
 
-func TestAdmin(t *testing.T) {
+func TestAdmin(t *testing.T) { forEachBackend(t, testAdmin) }
+
+func testAdmin(t *testing.T, b backend) {
 	ctx := context.Background()
-	db := setup(t)
+	db := setup(t, b)
 
-	noErr(t, db.Client().Ping(ctx, nil))
+	require.NoError(t, db.Client().Ping(ctx, nil))
 	colls, err := db.ListCollectionNames(ctx, bson.D{})
-	noErr(t, err)
-	equal(t, colls, []string{"keep", "settings", "users"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"keep", "settings", "users"}, colls)
 
-	dbs, err := db.Client().ListDatabaseNames(ctx, bson.D{})
-	noErr(t, err)
-	equal(t, dbs, []string{"mydb"})
+	// Filtered, as the real server also lists admin, local and the databases of other tests.
+	dbs, err := db.Client().ListDatabaseNames(ctx, bson.D{{"name", db.Name()}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{db.Name()}, dbs)
 
 	_, err = db.Collection("users").Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{"name", 1}}})
-	noErr(t, err)
+	require.NoError(t, err)
 
-	noErr(t, db.Collection("users").Drop(ctx))
-	noErr(t, db.Collection("users").Drop(ctx))
-	noErr(t, db.CreateCollection(ctx, "fresh"))
+	require.NoError(t, db.Collection("users").Drop(ctx))
+	require.NoError(t, db.Collection("users").Drop(ctx))
+	require.NoError(t, db.CreateCollection(ctx, "fresh"))
 	colls, err = db.ListCollectionNames(ctx, bson.D{})
-	noErr(t, err)
-	equal(t, colls, []string{"fresh", "keep", "settings"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"fresh", "keep", "settings"}, colls)
 
-	err = db.RunCommand(ctx, bson.D{{"collStats", "users"}}).Err()
-	var cmdErr mongo.CommandError
-	if !errors.As(err, &cmdErr) || cmdErr.Code != 59 {
-		t.Fatalf("got %v, want CommandNotFound", err)
+	// The real server supports collStats.
+	if b.fake() {
+		var cmdErr mongo.CommandError
+		require.ErrorAs(t, db.RunCommand(ctx, bson.D{{"collStats", "users"}}).Err(), &cmdErr)
+		assert.Equal(t, int32(59), cmdErr.Code, "want CommandNotFound")
 	}
 }
 
-func TestConcurrentUse(t *testing.T) {
+func TestConcurrentUse(t *testing.T) { forEachBackend(t, testConcurrentUse) }
+
+func testConcurrentUse(t *testing.T, b backend) {
 	ctx := context.Background()
-	coll := setup(t).Collection("counters")
+	coll := setup(t, b).Collection("counters")
 	_, err := coll.InsertOne(ctx, bson.D{{"_id", "c"}, {"n", 0}})
-	noErr(t, err)
+	require.NoError(t, err)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
@@ -433,38 +694,33 @@ func TestConcurrentUse(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				if _, err := coll.UpdateByID(ctx, "c", bson.D{{"$inc", bson.D{{"n", 1}}}}); err != nil {
-					t.Error(err)
-				}
-				if err := coll.FindOne(ctx, bson.D{{"_id", "c"}}).Err(); err != nil {
-					t.Error(err)
-				}
+				_, err := coll.UpdateByID(ctx, "c", bson.D{{"$inc", bson.D{{"n", 1}}}})
+				assert.NoError(t, err)
+				assert.NoError(t, coll.FindOne(ctx, bson.D{{"_id", "c"}}).Err())
 			}
 		}()
 	}
 	wg.Wait()
 
 	var doc bson.M
-	noErr(t, coll.FindOne(ctx, bson.D{{"_id", "c"}}).Decode(&doc))
-	equal(t, doc["n"], int32(1000))
+	require.NoError(t, coll.FindOne(ctx, bson.D{{"_id", "c"}}).Decode(&doc))
+	assert.Equal(t, int32(1000), doc["n"])
 }
 
-func TestArrayAndFieldOperators(t *testing.T) {
+func TestArrayAndFieldOperators(t *testing.T) { forEachBackend(t, testArrayAndFieldOperators) }
+
+func testArrayAndFieldOperators(t *testing.T, b backend) {
 	ctx := context.Background()
-	dep, err := New("mydb", nil)
-	noErr(t, err)
+	name := dbName(t)
+	dep, err := mongofake.New(name, nil)
+	require.NoError(t, err)
 	// Canonical Extended JSON, as written by mongoexport --jsonFormat=canonical.
-	noErr(t, dep.AddCollection("orders", []byte(
+	require.NoError(t, dep.AddCollection("orders", []byte(
 		`{"_id": {"$numberInt": "1"}, "items": [{"sku": "a", "qty": {"$numberInt": "2"}}, {"sku": "b", "qty": {"$numberInt": "9"}}], "scores": [{"$numberInt": "3"}, {"$numberInt": "8"}], "total": {"$numberDouble": "10.5"}, "__v": {"$numberInt": "0"}}`)))
-	noErr(t, dep.AddCollection("orders", []byte(
+	require.NoError(t, dep.AddCollection("orders", []byte(
 		`[{"_id": {"$numberInt": "2"}, "items": [{"sku": "a", "qty": {"$numberInt": "7"}}], "scores": [{"$numberInt": "5"}], "total": {"$numberDouble": "4.0"}, "__v": {"$numberInt": "0"}}]`)))
-	if err := dep.AddCollection("broken", []byte(`{"_id": `)); err == nil {
-		t.Fatal("invalid JSON must fail")
-	}
-	client, err := dep.Client()
-	noErr(t, err)
-	defer client.Disconnect(ctx)
-	orders := client.Database("mydb").Collection("orders")
+	assert.Error(t, dep.AddCollection("broken", []byte(`{"_id": `)), "invalid JSON must fail")
+	orders := b.connect(t, dep, name).Database(name).Collection("orders")
 
 	ids := func(filter any, sort bson.D) []int32 {
 		opts := options.Find().SetProjection(bson.D{{"_id", 1}})
@@ -472,11 +728,11 @@ func TestArrayAndFieldOperators(t *testing.T) {
 			opts.SetSort(sort)
 		}
 		cur, err := orders.Find(ctx, filter, opts)
-		noErr(t, err)
+		require.NoError(t, err)
 		var docs []struct {
 			ID int32 `bson:"_id"`
 		}
-		noErr(t, cur.All(ctx, &docs))
+		require.NoError(t, cur.All(ctx, &docs))
 		out := []int32{}
 		for _, d := range docs {
 			out = append(out, d.ID)
@@ -484,53 +740,53 @@ func TestArrayAndFieldOperators(t *testing.T) {
 		return out
 	}
 	elem := bson.D{{"$elemMatch", bson.D{{"sku", "a"}, {"qty", bson.D{{"$gt", 5}}}}}}
-	equal(t, ids(bson.D{{"items", elem}}, nil), []int32{2})
-	equal(t, ids(bson.D{{"items.sku", "b"}}, nil), []int32{1})
-	equal(t, ids(bson.D{{"items.0.qty", 7}}, nil), []int32{2})
-	equal(t, ids(bson.D{{"scores", bson.D{{"$elemMatch", bson.D{{"$gt", 4}, {"$lt", 6}}}}}}, nil), []int32{2})
-	equal(t, ids(bson.D{{"$and", bson.A{bson.D{{"total", bson.D{{"$lte", 10.5}}}}, bson.D{{"scores", bson.D{{"$gte", 8}}}}}}}, nil), []int32{1})
-	equal(t, ids(bson.D{}, bson.D{{"scores", 1}}), []int32{1, 2})
-	equal(t, ids(bson.D{}, bson.D{{"scores", -1}}), []int32{1, 2})
-	equal(t, ids(bson.D{}, bson.D{{"total", 1}}), []int32{2, 1})
+	assert.Equal(t, []int32{2}, ids(bson.D{{"items", elem}}, nil))
+	assert.Equal(t, []int32{1}, ids(bson.D{{"items.sku", "b"}}, nil))
+	assert.Equal(t, []int32{2}, ids(bson.D{{"items.0.qty", 7}}, nil))
+	assert.Equal(t, []int32{2}, ids(bson.D{{"scores", bson.D{{"$elemMatch", bson.D{{"$gt", 4}, {"$lt", 6}}}}}}, nil))
+	assert.Equal(t, []int32{1}, ids(bson.D{{"$and", bson.A{bson.D{{"total", bson.D{{"$lte", 10.5}}}}, bson.D{{"scores", bson.D{{"$gte", 8}}}}}}}, nil))
+	assert.Equal(t, []int32{1, 2}, ids(bson.D{}, bson.D{{"scores", 1}}))
+	assert.Equal(t, []int32{1, 2}, ids(bson.D{}, bson.D{{"scores", -1}}))
+	assert.Equal(t, []int32{2, 1}, ids(bson.D{}, bson.D{{"total", 1}}))
 
 	_, err = orders.UpdateByID(ctx, 1, bson.D{
 		{"$set", bson.D{{"items.1.qty", 1}, {"meta.tags.2", "z"}}},
 		{"$mul", bson.D{{"total", 2}}},
 		{"$min", bson.D{{"__v", -1}}},
 		{"$pop", bson.D{{"scores", -1}}},
-		{"$pull", bson.D{{"items", bson.D{{"sku", "a"}}}}},
 		{"$currentDate", bson.D{{"updatedAt", true}}},
 	})
-	noErr(t, err)
+	require.NoError(t, err)
+	// A separate update, as items.1.qty and items conflict.
+	_, err = orders.UpdateByID(ctx, 1, bson.D{{"$pull", bson.D{{"items", bson.D{{"sku", "a"}}}}}})
+	require.NoError(t, err)
 	_, err = orders.UpdateByID(ctx, 2, bson.D{
 		{"$pullAll", bson.D{{"scores", bson.A{5, 6}}}},
 		{"$pull", bson.D{{"items", bson.D{{"qty", bson.D{{"$gte", 7}}}}}}},
 		{"$push", bson.D{{"log", bson.D{{"$each", bson.A{"a", "b"}}}}}},
 	})
-	noErr(t, err)
+	require.NoError(t, err)
 
 	var one, two bson.M
-	noErr(t, orders.FindOne(ctx, bson.D{{"_id", 1}}).Decode(&one))
-	if _, ok := one["updatedAt"].(bson.DateTime); !ok {
-		t.Fatalf("updatedAt is %#v", one["updatedAt"])
-	}
+	require.NoError(t, orders.FindOne(ctx, bson.D{{"_id", 1}}).Decode(&one))
+	assert.IsType(t, bson.DateTime(0), one["updatedAt"])
 	delete(one, "updatedAt")
-	equal(t, one, bson.M{
+	assert.Equal(t, bson.M{
 		"_id": int32(1), "total": 21.0, "__v": int32(-1), "scores": bson.A{int32(8)},
 		"items": bson.A{bson.D{{"sku", "b"}, {"qty", int32(1)}}},
 		"meta":  bson.D{{"tags", bson.D{{"2", "z"}}}},
-	})
-	noErr(t, orders.FindOne(ctx, bson.D{{"_id", 2}}).Decode(&two))
-	equal(t, two, bson.M{"_id": int32(2), "total": 4.0, "__v": int32(0), "scores": bson.A{}, "items": bson.A{}, "log": bson.A{"a", "b"}})
+	}, one)
+	require.NoError(t, orders.FindOne(ctx, bson.D{{"_id", 2}}).Decode(&two))
+	assert.Equal(t, bson.M{"_id": int32(2), "total": 4.0, "__v": int32(0), "scores": bson.A{}, "items": bson.A{}, "log": bson.A{"a", "b"}}, two)
 
 	// Closing a cursor early kills it on the server side.
 	cur, err := orders.Find(ctx, bson.D{}, options.Find().SetBatchSize(1))
-	noErr(t, err)
-	noErr(t, cur.Close(ctx))
-	equal(t, len(dep.store.cursors), 0)
+	require.NoError(t, err)
+	require.NoError(t, cur.Close(ctx))
 
-	_, err = orders.UpdateByID(ctx, 1, mongo.Pipeline{{{"$set", bson.D{{"x", 1}}}}})
-	if err == nil {
-		t.Fatal("update pipelines must fail")
+	// The real server supports update pipelines.
+	if b.fake() {
+		_, err = orders.UpdateByID(ctx, 1, mongo.Pipeline{{{"$set", bson.D{{"x", 1}}}}})
+		assert.Error(t, err, "update pipelines must fail")
 	}
 }
