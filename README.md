@@ -83,15 +83,21 @@ func TestRepository(t *testing.T) {
 }
 ```
 
-`Main` starts `mongotest.DefaultImage` unless options say otherwise:
+`Main` and `StartContainer` take options; the defaults are `mongo:7` on
+`127.0.0.1` with a free port and a startup timeout of two minutes.
 
 ```go
 mongotest.Main(m, mongotest.WithImage("mongo:8.0"))
 mongotest.Main(m, mongotest.WithBuild("testdata/mongo", "")) // builds testdata/mongo/Dockerfile
+mongotest.Main(m, mongotest.WithPort(27017), mongotest.WithStartupTimeout(5*time.Minute))
+mongotest.Main(m, mongotest.WithConfig(mongotest.Config{Image: "mongo:8.0", Host: "docker"}))
 ```
 
-A custom image must, like the official ones, contain `mongosh` and accept
-`mongod` flags as arguments.
+`WithHost` sets the address the port is published on and the URI connects to;
+a host name publishes the port on all interfaces. A custom image must, like the
+official ones, accept `mongod` flags as arguments. If it defines no healthcheck,
+it must contain `mongosh`, which the default healthcheck uses. The replica set
+needed for transactions is initiated once the healthcheck passes.
 
 Each backend gets a database of its own. Use `mongotest.InsertExtJSON` for
 Extended JSON fixtures, and a type assertion to `*mongotest.Fake` for checks
