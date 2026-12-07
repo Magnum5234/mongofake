@@ -1,14 +1,18 @@
 package mongofake_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +29,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 
 	"github.com/Magnum5234/mongofake"
 )
@@ -226,69 +231,119 @@ func stopMongo(ctx context.Context, docker *client.Client, id string) {
 	}
 }
 
-// backend is a server the tests run against.
-type backend struct {
-	name string
-	uri  string // empty for the in-memory deployment
+// backend is a server the tests run against. Each test gets a fresh one with its own database.
+type backend interface {
+	// Insert adds the Extended JSON documents in data (an array or one object per line)
+	// to the collection coll. Empty data creates the collection.
+	Insert(t *testing.T, coll string, data []byte)
+	// ClientOptions returns the options of a client connected to the backend.
+	ClientOptions(t *testing.T) *options.ClientOptions
+	// Database is the name of the database holding the inserted documents.
+	Database() string
 }
-
-func (b backend) fake() bool { return b.uri == "" }
 
 // forEachBackend runs test against the fake deployment and, unless -short is set,
 // against the MongoDB container started by TestMain.
 func forEachBackend(t *testing.T, test func(t *testing.T, b backend)) {
-	backends := []backend{{name: "fake"}}
+	backends := map[string]func(t *testing.T) backend{"fake": newFakeBackend}
 	if mongoURI != "" {
-		backends = append(backends, backend{name: "mongodb", uri: mongoURI})
+		backends["mongodb"] = newMongoBackend
 	}
-	for _, b := range backends {
-		t.Run(b.name, func(t *testing.T) { test(t, b) })
+	for _, name := range slices.Sorted(maps.Keys(backends)) {
+		t.Run(name, func(t *testing.T) { test(t, backends[name](t)) })
 	}
 }
 
-// newClient is the only difference between the backends: how the client is configured.
-func (b backend) newClient(dep *mongofake.Deployment) (*mongo.Client, error) {
-	if b.fake() {
-		return dep.Client()
-	}
-	return mongo.Connect(options.Client().ApplyURI(b.uri))
+// fakeBackend is the in-memory deployment.
+type fakeBackend struct {
+	dep *mongofake.Deployment
+	db  string
 }
 
-// connect returns a client for b whose database name holds the documents of dep.
-// On the real server they are copied from dep first.
-func (b backend) connect(t *testing.T, dep *mongofake.Deployment, name string) *mongo.Client {
+func newFakeBackend(t *testing.T) backend {
+	db := dbName(t)
+	dep, err := mongofake.New(db, nil)
+	require.NoError(t, err)
+	return &fakeBackend{dep: dep, db: db}
+}
+
+func (f *fakeBackend) Insert(t *testing.T, coll string, data []byte) {
 	t.Helper()
-	mc, err := b.newClient(dep)
+	require.NoError(t, f.dep.AddCollection(coll, data))
+}
+
+func (f *fakeBackend) ClientOptions(t *testing.T) *options.ClientOptions {
+	t.Helper()
+	opts := options.Client()
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", f.dep))
+	return opts
+}
+
+func (f *fakeBackend) Database() string { return f.db }
+
+// mongoBackend is the MongoDB container started by TestMain.
+type mongoBackend struct {
+	db *mongo.Database
+}
+
+func newMongoBackend(t *testing.T) backend {
+	mc, err := mongo.Connect(options.Client().ApplyURI(mongoURI))
 	require.NoError(t, err)
 	t.Cleanup(func() { disconnect(t, mc) })
-	if !b.fake() {
-		copyDatabase(t, dep, mc.Database(name))
-	}
-	return mc
+	return &mongoBackend{db: mc.Database(dbName(t))}
 }
 
-// copyDatabase copies every collection of dep's database with dst's name into dst.
-func copyDatabase(t *testing.T, dep *mongofake.Deployment, dst *mongo.Database) {
+func (m *mongoBackend) Insert(t *testing.T, coll string, data []byte) {
 	t.Helper()
 	ctx := context.Background()
-	src, err := dep.Client()
+	docs := parseExtJSON(t, data)
+	if len(docs) == 0 {
+		require.NoError(t, m.db.CreateCollection(ctx, coll))
+		return
+	}
+	_, err := m.db.Collection(coll).InsertMany(ctx, docs)
 	require.NoError(t, err)
-	defer disconnect(t, src)
+}
 
-	srcDB := src.Database(dst.Name())
-	colls, err := srcDB.ListCollectionNames(ctx, bson.D{})
-	require.NoError(t, err)
-	for _, name := range colls {
-		require.NoError(t, dst.CreateCollection(ctx, name))
-		cur, err := srcDB.Collection(name).Find(ctx, bson.D{})
-		require.NoError(t, err)
-		var docs []bson.D
-		require.NoError(t, cur.All(ctx, &docs))
-		if len(docs) > 0 {
-			_, err = dst.Collection(name).InsertMany(ctx, docs)
-			require.NoError(t, err)
+func (m *mongoBackend) ClientOptions(*testing.T) *options.ClientOptions {
+	return options.Client().ApplyURI(mongoURI)
+}
+
+func (m *mongoBackend) Database() string { return m.db.Name() }
+
+func isFake(b backend) bool {
+	_, ok := b.(*fakeBackend)
+	return ok
+}
+
+// parseExtJSON decodes a JSON array or a stream of objects of Extended JSON documents.
+func parseExtJSON(t *testing.T, data []byte) []bson.D {
+	t.Helper()
+	var raws []json.RawMessage
+	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '[' {
+		require.NoError(t, json.Unmarshal(trimmed, &raws))
+	} else {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for dec.More() {
+			var raw json.RawMessage
+			require.NoError(t, dec.Decode(&raw))
+			raws = append(raws, raw)
 		}
 	}
+	docs := make([]bson.D, len(raws))
+	for i, raw := range raws {
+		require.NoError(t, bson.UnmarshalExtJSON(raw, false, &docs[i]))
+	}
+	return docs
+}
+
+// connect connects a client with the backend's options and returns its test database.
+func connect(t *testing.T, b backend) *mongo.Database {
+	t.Helper()
+	mc, err := mongo.Connect(b.ClientOptions(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { disconnect(t, mc) })
+	return mc.Database(b.Database())
 }
 
 func disconnect(t *testing.T, mc *mongo.Client) {
@@ -309,18 +364,37 @@ func dbName(t *testing.T) string {
 	return fmt.Sprintf("%.50s_%d", name, dbCount.Add(1))
 }
 
+// setup inserts the shared test data and connects to the backend.
 func setup(t *testing.T, b backend) *mongo.Database {
 	t.Helper()
+	b.Insert(t, "users", []byte(usersJSON))
+	b.Insert(t, "settings", []byte(settingsJSON))
+	b.Insert(t, "keep", []byte("[]"))
+	return connect(t, b)
+}
+
+// TestNew loads collections from a file system, which only the fake supports.
+func TestNew(t *testing.T) {
+	ctx := context.Background()
 	files := fstest.MapFS{
 		"users.json":           {Data: []byte(usersJSON)},
 		"data/settings.json":   {Data: []byte(settingsJSON)},
 		"data/ignored.txt":     {Data: []byte("not json")},
 		"data/empty/keep.json": {Data: []byte("[]")},
 	}
-	name := dbName(t)
-	dep, err := mongofake.New(name, files)
+	dep, err := mongofake.New("mydb", files)
 	require.NoError(t, err)
-	return b.connect(t, dep, name).Database(name)
+	mc, err := dep.Client()
+	require.NoError(t, err)
+	t.Cleanup(func() { disconnect(t, mc) })
+
+	db := mc.Database("mydb")
+	colls, err := db.ListCollectionNames(ctx, bson.D{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"keep", "settings", "users"}, colls)
+	n, err := db.Collection("users").CountDocuments(ctx, bson.D{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(5), n)
 }
 
 func names(t *testing.T, cur *mongo.Cursor, err error) []string {
@@ -381,7 +455,7 @@ func testFind(t *testing.T, b backend) {
 	}
 
 	// The real server supports $where.
-	if b.fake() {
+	if isFake(b) {
 		_, err = users.Find(ctx, bson.D{{"$where", "true"}})
 		assert.Error(t, err, "unsupported operators must fail")
 	}
@@ -673,7 +747,7 @@ func testAdmin(t *testing.T, b backend) {
 	assert.ElementsMatch(t, []string{"fresh", "keep", "settings"}, colls)
 
 	// The real server supports collStats.
-	if b.fake() {
+	if isFake(b) {
 		var cmdErr mongo.CommandError
 		require.ErrorAs(t, db.RunCommand(ctx, bson.D{{"collStats", "users"}}).Err(), &cmdErr)
 		assert.Equal(t, int32(59), cmdErr.Code, "want CommandNotFound")
@@ -711,16 +785,15 @@ func TestArrayAndFieldOperators(t *testing.T) { forEachBackend(t, testArrayAndFi
 
 func testArrayAndFieldOperators(t *testing.T, b backend) {
 	ctx := context.Background()
-	name := dbName(t)
-	dep, err := mongofake.New(name, nil)
-	require.NoError(t, err)
 	// Canonical Extended JSON, as written by mongoexport --jsonFormat=canonical.
-	require.NoError(t, dep.AddCollection("orders", []byte(
-		`{"_id": {"$numberInt": "1"}, "items": [{"sku": "a", "qty": {"$numberInt": "2"}}, {"sku": "b", "qty": {"$numberInt": "9"}}], "scores": [{"$numberInt": "3"}, {"$numberInt": "8"}], "total": {"$numberDouble": "10.5"}, "__v": {"$numberInt": "0"}}`)))
-	require.NoError(t, dep.AddCollection("orders", []byte(
-		`[{"_id": {"$numberInt": "2"}, "items": [{"sku": "a", "qty": {"$numberInt": "7"}}], "scores": [{"$numberInt": "5"}], "total": {"$numberDouble": "4.0"}, "__v": {"$numberInt": "0"}}]`)))
-	assert.Error(t, dep.AddCollection("broken", []byte(`{"_id": `)), "invalid JSON must fail")
-	orders := b.connect(t, dep, name).Database(name).Collection("orders")
+	b.Insert(t, "orders", []byte(
+		`{"_id": {"$numberInt": "1"}, "items": [{"sku": "a", "qty": {"$numberInt": "2"}}, {"sku": "b", "qty": {"$numberInt": "9"}}], "scores": [{"$numberInt": "3"}, {"$numberInt": "8"}], "total": {"$numberDouble": "10.5"}, "__v": {"$numberInt": "0"}}`))
+	b.Insert(t, "orders", []byte(
+		`[{"_id": {"$numberInt": "2"}, "items": [{"sku": "a", "qty": {"$numberInt": "7"}}], "scores": [{"$numberInt": "5"}], "total": {"$numberDouble": "4.0"}, "__v": {"$numberInt": "0"}}]`))
+	if f, ok := b.(*fakeBackend); ok {
+		assert.Error(t, f.dep.AddCollection("broken", []byte(`{"_id": `)), "invalid JSON must fail")
+	}
+	orders := connect(t, b).Collection("orders")
 
 	ids := func(filter any, sort bson.D) []int32 {
 		opts := options.Find().SetProjection(bson.D{{"_id", 1}})
@@ -749,7 +822,7 @@ func testArrayAndFieldOperators(t *testing.T, b backend) {
 	assert.Equal(t, []int32{1, 2}, ids(bson.D{}, bson.D{{"scores", -1}}))
 	assert.Equal(t, []int32{2, 1}, ids(bson.D{}, bson.D{{"total", 1}}))
 
-	_, err = orders.UpdateByID(ctx, 1, bson.D{
+	_, err := orders.UpdateByID(ctx, 1, bson.D{
 		{"$set", bson.D{{"items.1.qty", 1}, {"meta.tags.2", "z"}}},
 		{"$mul", bson.D{{"total", 2}}},
 		{"$min", bson.D{{"__v", -1}}},
@@ -785,7 +858,7 @@ func testArrayAndFieldOperators(t *testing.T, b backend) {
 	require.NoError(t, cur.Close(ctx))
 
 	// The real server supports update pipelines.
-	if b.fake() {
+	if isFake(b) {
 		_, err = orders.UpdateByID(ctx, 1, mongo.Pipeline{{{"$set", bson.D{{"x", 1}}}}})
 		assert.Error(t, err, "update pipelines must fail")
 	}
