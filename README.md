@@ -29,12 +29,9 @@ go get github.com/Magnum5234/mongofake
 ## Usage
 
 ```go
-//go:embed testdata/*.json
-var testdata embed.FS
-
 func TestRepository(t *testing.T) {
-	dep, err := mongofake.New("mydb", testdata)
-	if err != nil {
+	dep := mongofake.New("mydb")
+	if err := dep.AddDocuments("users", []User{{Name: "Ada"}}); err != nil {
 		t.Fatal(err)
 	}
 	client, err := dep.Client()
@@ -48,16 +45,47 @@ func TestRepository(t *testing.T) {
 }
 ```
 
-`New` loads every `.json` file of the file system (subdirectories included) into
-a collection named after the file, so `testdata/users.json` becomes `users`.
-Any `fs.FS` works: `embed.FS`, `os.DirFS`, `fstest.MapFS`. Pass `nil` to start
-with an empty database.
+Documents can be added in three ways; each call appends to the collection:
 
-Collections can also be added from memory:
+- `AddDocuments(collection, docs)` takes a slice of Go values: structs with
+  `bson` tags, maps or `bson.D`.
+- `AddExtJSON(collection, data)` takes Extended JSON (see below). Plain JSON, as
+  written by `encoding/json`, works too.
+- `AddFS(files)` loads every `.json` file of a file system (subdirectories
+  included) into a collection named after the file, so `testdata/users.json`
+  becomes `users`. Any `fs.FS` works: `embed.FS`, `os.DirFS`, `fstest.MapFS`.
 
 ```go
-err := dep.AddCollection("orders", []byte(`[{"_id": 1, "total": 10.5}]`))
+//go:embed testdata/*.json
+var testdata embed.FS
+
+dep := mongofake.New("mydb")
+err := dep.AddFS(testdata)
 ```
+
+`ClientOptions` returns the options to connect a client yourself.
+
+### Testing against a real server
+
+The `mongotest` package runs the same test against the fake and against MongoDB
+in a Docker container. Without `-short`, `Main` starts the container (it needs a
+Docker socket); with `-short`, only the fake runs.
+
+```go
+func TestMain(m *testing.M) { os.Exit(mongotest.Main(m)) }
+
+func TestRepository(t *testing.T) {
+	mongotest.ForEach(t, func(t *testing.T, b mongotest.Backend) {
+		b.Insert(t, "users", []User{{Name: "Ada"}})
+		db := mongotest.Connect(t, b)
+		// use db as usual
+	})
+}
+```
+
+Each backend gets a database of its own. Use `mongotest.InsertExtJSON` for
+Extended JSON fixtures, and a type assertion to `*mongotest.Fake` for checks
+that only apply to the fake.
 
 ### Data format
 

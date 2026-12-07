@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// readDocs parses Extended JSON documents (canonical or relaxed) from data.
+// ParseExtJSON parses Extended JSON documents (canonical or relaxed) from data.
 // It accepts a JSON array (mongoexport --jsonArray, Compass) or one object per line (mongoexport).
-func readDocs(data []byte) ([]bson.D, error) {
+func ParseExtJSON(data []byte) ([]bson.D, error) {
 	var raws []json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(data))
 	for {
@@ -39,7 +40,26 @@ func readDocs(data []byte) ([]bson.D, error) {
 		if err := bson.UnmarshalExtJSON(raw, false, &doc); err != nil {
 			return nil, fmt.Errorf("document %d: %w", i, err)
 		}
-		docs = append(docs, ensureID(doc))
+		docs = append(docs, doc)
+	}
+	return docs, nil
+}
+
+// toDocs converts a slice of Go values (structs, maps, bson.D, ...) into documents.
+func toDocs(values any) ([]bson.D, error) {
+	v := reflect.ValueOf(values)
+	if v.Kind() != reflect.Slice && v.Kind() != reflect.Array {
+		return nil, fmt.Errorf("mongofake: documents must be a slice, got %T", values)
+	}
+	docs := make([]bson.D, v.Len())
+	for i := range docs {
+		raw, err := bson.Marshal(v.Index(i).Interface())
+		if err != nil {
+			return nil, fmt.Errorf("document %d: %w", i, err)
+		}
+		if err := bson.Unmarshal(raw, &docs[i]); err != nil {
+			return nil, fmt.Errorf("document %d: %w", i, err)
+		}
 	}
 	return docs, nil
 }

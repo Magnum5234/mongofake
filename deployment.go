@@ -57,15 +57,19 @@ var (
 	_ driver.Subscriber   = (*Deployment)(nil)
 )
 
-// New returns a Deployment whose database holds one collection per .json file in files.
-// Each collection is named after its file without the extension; subdirectories are
-// searched too. A nil files starts with an empty database.
-func New(database string, files fs.FS) (*Deployment, error) {
-	d := &Deployment{store: newStore(), database: database}
-	if files == nil {
-		return d, nil
-	}
-	err := fs.WalkDir(files, ".", func(name string, entry fs.DirEntry, err error) error {
+// New returns a Deployment with an empty database. Add documents with AddDocuments,
+// AddExtJSON or AddFS.
+func New(database string) *Deployment {
+	return &Deployment{store: newStore(), database: database}
+}
+
+// Database returns the name of the deployment's database.
+func (d *Deployment) Database() string { return d.database }
+
+// AddFS adds one collection per .json file in files, named after the file without
+// the extension. Subdirectories are searched too; other files are ignored.
+func (d *Deployment) AddFS(files fs.FS) error {
+	return fs.WalkDir(files, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || path.Ext(name) != ".json" {
 			return err
 		}
@@ -73,38 +77,60 @@ func New(database string, files fs.FS) (*Deployment, error) {
 		if err != nil {
 			return err
 		}
-		if err := d.AddCollection(strings.TrimSuffix(path.Base(name), ".json"), data); err != nil {
+		if err := d.AddExtJSON(strings.TrimSuffix(path.Base(name), ".json"), data); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return d, nil
 }
 
-// AddCollection adds the Extended JSON documents in data to the collection name.
-// data is either a JSON array or a stream of objects (one per line); documents
-// are appended if the collection already exists.
-func (d *Deployment) AddCollection(name string, data []byte) error {
-	docs, err := readDocs(data)
+// AddExtJSON adds the Extended JSON documents in data to the collection; see ParseExtJSON.
+// Plain JSON, such as the output of encoding/json, is valid Extended JSON.
+func (d *Deployment) AddExtJSON(collection string, data []byte) error {
+	docs, err := ParseExtJSON(data)
 	if err != nil {
 		return err
 	}
+	d.add(collection, docs)
+	return nil
+}
+
+// AddDocuments adds Go values to the collection. docs must be a slice of anything
+// the bson package marshals to a document: structs, maps or bson.D.
+func (d *Deployment) AddDocuments(collection string, docs any) error {
+	converted, err := toDocs(docs)
+	if err != nil {
+		return err
+	}
+	d.add(collection, converted)
+	return nil
+}
+
+// add appends docs to the collection, creating it even if docs is empty.
+func (d *Deployment) add(collection string, docs []bson.D) {
 	d.store.mu.Lock()
 	defer d.store.mu.Unlock()
 
-	c := d.store.coll(d.database, name, true)
-	c.docs = append(c.docs, docs...)
-	return nil
+	c := d.store.coll(d.database, collection, true)
+	for _, doc := range docs {
+		c.docs = append(c.docs, ensureID(doc))
+	}
+}
+
+// ClientOptions returns options that connect a client to this deployment.
+func (d *Deployment) ClientOptions() (*options.ClientOptions, error) {
+	opts := options.Client()
+	if err := xoptions.SetInternalClientOptions(opts, "deployment", d); err != nil {
+		return nil, err
+	}
+	return opts, nil
 }
 
 // Client returns a mongo.Client that talks to this deployment.
 // Extra options (registry, monitors, ...) must not configure hosts or connections.
 func (d *Deployment) Client(opts ...*options.ClientOptions) (*mongo.Client, error) {
-	base := options.Client()
-	if err := xoptions.SetInternalClientOptions(base, "deployment", d); err != nil {
+	base, err := d.ClientOptions()
+	if err != nil {
 		return nil, err
 	}
 	return mongo.Connect(append(opts, base)...)
