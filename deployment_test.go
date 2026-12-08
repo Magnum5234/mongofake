@@ -101,6 +101,23 @@ func testAddDocuments(t *testing.T, b mongotest.Backend) {
 	}
 }
 
+// TestClientOptions checks that client options apply to inserted data and to Connect.
+func TestClientOptions(t *testing.T) {
+	type item struct {
+		Name string `json:"n"`
+	}
+	jsonTags := func(o *options.ClientOptions) (*options.ClientOptions, error) {
+		return o.SetBSONOptions(&options.BSONOptions{UseJSONStructTags: true}), nil
+	}
+	b := mongotest.NewFake(t, jsonTags)
+	b.Insert(t, "items", []item{{"a"}})
+
+	var got item
+	err := mongotest.Connect(t, b).Collection("items").FindOne(context.Background(), bson.D{{"n", "a"}}).Decode(&got)
+	require.NoError(t, err)
+	assert.Equal(t, item{"a"}, got)
+}
+
 func names(t *testing.T, cur *mongo.Cursor, err error) []string {
 	t.Helper()
 	require.NoError(t, err)

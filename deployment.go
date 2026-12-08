@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"path"
 	"strings"
-	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -43,18 +42,13 @@ var serverDescription = description.Server{
 type Deployment struct {
 	store    *store
 	database string
-
-	updates       chan description.Topology
-	subscribeOnce sync.Once
-	closeOnce     sync.Once
 }
 
 var (
-	_ driver.Deployment   = (*Deployment)(nil)
-	_ driver.Server       = (*Deployment)(nil)
-	_ driver.Connector    = (*Deployment)(nil)
-	_ driver.Disconnector = (*Deployment)(nil)
-	_ driver.Subscriber   = (*Deployment)(nil)
+	_ driver.Deployment = (*Deployment)(nil)
+	_ driver.Server     = (*Deployment)(nil)
+	_ driver.Connector  = (*Deployment)(nil)
+	_ driver.Subscriber = (*Deployment)(nil)
 )
 
 // New returns a Deployment with an empty database. Add documents with AddDocuments,
@@ -158,23 +152,12 @@ func (d *Deployment) RTTMonitor() driver.RTTMonitor { return zeroRTT{} }
 // Connect implements driver.Connector.
 func (d *Deployment) Connect() error { return nil }
 
-// Disconnect implements driver.Disconnector.
-func (d *Deployment) Disconnect(context.Context) error {
-	d.closeOnce.Do(func() {
-		if d.updates != nil {
-			close(d.updates)
-		}
-	})
-	return nil
-}
-
-// Subscribe implements driver.Subscriber. The single update enables sessions on the client.
+// Subscribe implements driver.Subscriber. Each client gets a channel of its own with a
+// single update, which sets the session timeout; any number of clients can be connected.
 func (d *Deployment) Subscribe() (*driver.Subscription, error) {
-	d.subscribeOnce.Do(func() {
-		d.updates = make(chan description.Topology, 1)
-		d.updates <- description.Topology{SessionTimeoutMinutes: &sessionTimeoutMinutes}
-	})
-	return &driver.Subscription{Updates: d.updates}, nil
+	updates := make(chan description.Topology, 1)
+	updates <- description.Topology{SessionTimeoutMinutes: &sessionTimeoutMinutes}
+	return &driver.Subscription{Updates: updates}, nil
 }
 
 // Unsubscribe implements driver.Subscriber.

@@ -58,6 +58,9 @@ type Config struct {
 	// Keep leaves the container running after the tests, e.g. to inspect the data.
 	// It is still removed if starting fails. Set Name too, so the next run replaces it.
 	Keep bool
+	// ClientOptions change the client options of the backends ForEach creates, after
+	// each backend has set its own. They do not affect the container.
+	ClientOptions []ClientOpts
 }
 
 // Option changes the Config of the container started by Main or StartContainer.
@@ -105,6 +108,24 @@ func WithKeep() Option {
 	return func(c *Config) { c.Keep = true }
 }
 
+// WithClientOptions adds ClientOpts for the backends ForEach creates, e.g.
+//
+//	mongotest.WithClientOptions(func(o *options.ClientOptions) (*options.ClientOptions, error) {
+//		return o.SetBSONOptions(&options.BSONOptions{UseJSONStructTags: true}), nil
+//	})
+func WithClientOptions(clientOpts ...ClientOpts) Option {
+	return func(c *Config) { c.ClientOptions = append(c.ClientOptions, clientOpts...) }
+}
+
+// newConfig applies opts to an empty Config and fills in the defaults.
+func newConfig(opts []Option) Config {
+	var cfg Config
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return cfg.withDefaults()
+}
+
 // withDefaults returns c with the defaults filled in.
 func (c Config) withDefaults() Config {
 	if c.Image == "" {
@@ -126,19 +147,24 @@ const replicaSet = "rs0"
 // healthcheck is used if the image defines none; it succeeds once the server answers.
 const healthcheck = `quit(db.adminCommand('ping').ok ? 0 : 1)`
 
-// containerURI is set by Main once its container accepts writes.
-var containerURI string
+// mainState is set by Main and read by ForEach.
+var mainState struct {
+	uri        string // empty unless Main started a container
+	clientOpts []ClientOpts
+}
 
 // Main is meant for TestMain. Unless -short is set, it starts a container, runs the
 // tests and stops the container. It returns the exit code.
 func Main(m *testing.M, opts ...Option) int {
 	flag.Parse() // testing.Short needs parsed flags
+	cfg := newConfig(opts)
+	mainState.clientOpts = cfg.ClientOptions
 	if testing.Short() {
 		return m.Run()
 	}
 
 	ctx := context.Background()
-	c, err := StartContainer(ctx, opts...)
+	c, err := StartContainer(ctx, WithConfig(cfg))
 	if err != nil {
 		log.Printf("mongotest: %v", err)
 		return 1
@@ -149,7 +175,7 @@ func Main(m *testing.M, opts ...Option) int {
 		}
 	}()
 
-	containerURI = c.URI
+	mainState.uri = c.URI
 	return m.Run()
 }
 
@@ -167,11 +193,7 @@ type Container struct {
 // StartContainer starts a container and waits until its healthcheck passes and the
 // server accepts writes. An image is pulled only if it is missing locally.
 func StartContainer(ctx context.Context, opts ...Option) (*Container, error) {
-	var cfg Config
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-	cfg = cfg.withDefaults()
+	cfg := newConfig(opts)
 
 	docker, err := client.New(client.FromEnv)
 	if err != nil {

@@ -38,6 +38,10 @@ type Backend interface {
 	Database() string
 }
 
+// ClientOpts changes the client options of a backend after the backend has set its own,
+// e.g. to set a registry or BSON options. It must not change how the client connects.
+type ClientOpts func(opts *options.ClientOptions) (*options.ClientOptions, error)
+
 // InsertExtJSON inserts Extended JSON documents (an array or one object per line) into b.
 func InsertExtJSON(t testing.TB, b Backend, collection string, data []byte) {
 	t.Helper()
@@ -52,108 +56,115 @@ func InsertExtJSON(t testing.TB, b Backend, collection string, data []byte) {
 // The client is disconnected when the test ends.
 func Connect(t testing.TB, b Backend) *mongo.Database {
 	t.Helper()
-	client, err := mongo.Connect(b.ClientOptions(t))
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() { disconnect(t, client) })
-	return client.Database(b.Database())
+	return connect(t, b.ClientOptions(t)).Database(b.Database())
 }
 
 // ForEach runs test as a subtest against the fake and, if Main started a container,
-// against MongoDB. Each subtest gets a new backend.
+// against MongoDB. Each subtest gets a new backend with the client options given to Main.
 func ForEach(t *testing.T, test func(t *testing.T, b Backend)) {
-	t.Run("fake", func(t *testing.T) { test(t, NewFake(t)) })
-	if containerURI != "" {
-		t.Run("mongodb", func(t *testing.T) { test(t, NewMongo(t, containerURI)) })
+	t.Run("fake", func(t *testing.T) { test(t, NewFake(t, mainState.clientOpts...)) })
+	if mainState.uri != "" {
+		t.Run("mongodb", func(t *testing.T) { test(t, NewMongo(t, mainState.uri, mainState.clientOpts...)) })
 	}
 }
 
 // Fake is the in-memory mongofake deployment.
 type Fake struct {
+	clientBackend
 	dep *mongofake.Deployment
 }
 
 // NewFake returns a fake backend with an empty database.
-func NewFake(t testing.TB) *Fake {
-	return &Fake{dep: mongofake.New(databaseName(t))}
+func NewFake(t testing.TB, clientOpts ...ClientOpts) *Fake {
+	t.Helper()
+	dep := mongofake.New(databaseName(t))
+	return &Fake{
+		clientBackend: newClientBackend(t, dep.Database(), dep.ClientOptions, clientOpts),
+		dep:           dep,
+	}
 }
 
 // Deployment returns the underlying deployment, e.g. for fake-only checks.
 func (f *Fake) Deployment() *mongofake.Deployment { return f.dep }
 
-// Insert implements Backend.
-func (f *Fake) Insert(t testing.TB, collection string, docs any) {
-	t.Helper()
-	if err := f.dep.AddDocuments(collection, docs); err != nil {
-		t.Fatalf("insert into %s: %v", collection, err)
-	}
+// Mongo is a real MongoDB server.
+type Mongo struct {
+	clientBackend
 }
 
-// ClientOptions implements Backend.
-func (f *Fake) ClientOptions(t testing.TB) *options.ClientOptions {
+// NewMongo returns a backend on the server at uri, using a new database named after the test.
+func NewMongo(t testing.TB, uri string, clientOpts ...ClientOpts) *Mongo {
 	t.Helper()
-	opts, err := f.dep.ClientOptions()
+	base := func() (*options.ClientOptions, error) { return options.Client().ApplyURI(uri), nil }
+	return &Mongo{clientBackend: newClientBackend(t, databaseName(t), base, clientOpts)}
+}
+
+// clientBackend implements Backend for both backends, which differ only in their base options.
+// Data is inserted through a client, so the ClientOpts (e.g. a registry) apply to it too.
+type clientBackend struct {
+	baseOptions func() (*options.ClientOptions, error)
+	clientOpts  []ClientOpts
+	db          *mongo.Database // for inserts
+}
+
+func newClientBackend(t testing.TB, database string, baseOptions func() (*options.ClientOptions, error), clientOpts []ClientOpts) clientBackend {
+	t.Helper()
+	b := clientBackend{baseOptions: baseOptions, clientOpts: clientOpts}
+	b.db = connect(t, b.ClientOptions(t)).Database(database)
+	return b
+}
+
+// ClientOptions implements Backend: the base options, then the ClientOpts in order.
+func (b *clientBackend) ClientOptions(t testing.TB) *options.ClientOptions {
+	t.Helper()
+	opts, err := b.baseOptions()
 	if err != nil {
 		t.Fatalf("client options: %v", err)
+	}
+	for _, apply := range b.clientOpts {
+		if opts, err = apply(opts); err != nil {
+			t.Fatalf("client options: %v", err)
+		}
 	}
 	return opts
 }
 
 // Database implements Backend.
-func (f *Fake) Database() string { return f.dep.Database() }
-
-// Mongo is a real MongoDB server.
-type Mongo struct {
-	uri string
-	db  *mongo.Database
-}
-
-// NewMongo returns a backend on the server at uri, using a new database named after the test.
-func NewMongo(t testing.TB, uri string) *Mongo {
-	t.Helper()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(func() { disconnect(t, client) })
-	return &Mongo{uri: uri, db: client.Database(databaseName(t))}
-}
+func (b *clientBackend) Database() string { return b.db.Name() }
 
 // codeNamespaceExists is returned when creating a collection that exists.
 const codeNamespaceExists = 48
 
 // Insert implements Backend.
-func (m *Mongo) Insert(t testing.TB, collection string, docs any) {
+func (b *clientBackend) Insert(t testing.TB, collection string, docs any) {
 	t.Helper()
 	ctx := context.Background()
 	if v := reflect.ValueOf(docs); v.Kind() == reflect.Slice && v.Len() == 0 {
-		// Matches the fake, where inserting nothing creates the collection.
 		var cmdErr mongo.CommandError
-		if err := m.db.CreateCollection(ctx, collection); err != nil &&
+		if err := b.db.CreateCollection(ctx, collection); err != nil &&
 			!(errors.As(err, &cmdErr) && cmdErr.Code == codeNamespaceExists) {
 			t.Fatalf("create %s: %v", collection, err)
 		}
 		return
 	}
-	if _, err := m.db.Collection(collection).InsertMany(ctx, docs); err != nil {
+	if _, err := b.db.Collection(collection).InsertMany(ctx, docs); err != nil {
 		t.Fatalf("insert into %s: %v", collection, err)
 	}
 }
 
-// ClientOptions implements Backend.
-func (m *Mongo) ClientOptions(testing.TB) *options.ClientOptions {
-	return options.Client().ApplyURI(m.uri)
-}
-
-// Database implements Backend.
-func (m *Mongo) Database() string { return m.db.Name() }
-
-func disconnect(t testing.TB, client *mongo.Client) {
+// connect connects a client and disconnects it when the test ends.
+func connect(t testing.TB, opts *options.ClientOptions) *mongo.Client {
 	t.Helper()
-	if err := client.Disconnect(context.Background()); err != nil {
-		t.Errorf("disconnect: %v", err)
+	client, err := mongo.Connect(opts)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := client.Disconnect(context.Background()); err != nil {
+			t.Errorf("disconnect: %v", err)
+		}
+	})
+	return client
 }
 
 var databaseCount atomic.Int64

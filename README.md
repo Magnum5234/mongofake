@@ -95,6 +95,7 @@ usual environment (`DOCKER_HOST`, ...) or the default socket.
 | `InsertExtJSON(t, b, coll, data)` | Adds Extended JSON documents, e.g. a fixture file. |
 | `Connect(t, b)` | Connects a client and returns the backend's database; disconnects when the test ends. |
 | `StartContainer(ctx, opts...)` | Starts a container without `Main`; stop it with `Close` or `Stop`. |
+| `NewFake(t, clientOpts...)`, `NewMongo(t, uri, clientOpts...)` | Create a single backend without `ForEach`. |
 
 Each backend has a database of its own, so tests do not share data. For checks
 that only apply to the fake, use a type assertion to `*mongotest.Fake`.
@@ -113,6 +114,7 @@ that only apply to the fake, use a type assertion to `*mongotest.Fake`.
 | `WithPort(port)` | `Port` | a free port | Fixed host port. |
 | `WithName(name)` | `Name` | chosen by Docker | Container name. A container with this name from an earlier run is removed first. |
 | `WithKeep()` | `Keep` | off | Leaves the container running after the tests, e.g. to inspect the data. It is still removed if starting fails. |
+| `WithClientOptions(fns...)` | `ClientOptions` | none | Changes the client options of both backends after their own, e.g. a registry or BSON options. They apply to `Insert` too. |
 | `WithConfig(cfg)` | all | | Replaces the whole `Config`; options after it change single fields. |
 
 ```go
@@ -124,6 +126,11 @@ mongotest.Main(m, mongotest.WithBuild("testdata/mongo", ""))
 
 // Keep the container for debugging; the next run replaces it.
 mongotest.Main(m, mongotest.WithName("myapp-mongo"), mongotest.WithKeep())
+
+// Encode test data and decode results with the json struct tags.
+mongotest.Main(m, mongotest.WithClientOptions(func(o *options.ClientOptions) (*options.ClientOptions, error) {
+	return o.SetBSONOptions(&options.BSONOptions{UseJSONStructTags: true}), nil
+}))
 
 // All settings at once.
 mongotest.Main(m, mongotest.WithConfig(mongotest.Config{Image: "mongo:8.0", Host: "docker"}))
