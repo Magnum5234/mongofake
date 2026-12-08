@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/jsonstream"
 	"github.com/moby/moby/api/types/network"
@@ -51,6 +52,12 @@ type Config struct {
 	Host string
 	// Port is the published host port. Default: a free port.
 	Port int
+	// Name names the container. A container with this name, e.g. one kept by an earlier
+	// run, is removed before the new one starts. Default: a name chosen by Docker.
+	Name string
+	// Keep leaves the container running after the tests, e.g. to inspect the data.
+	// It is still removed if starting fails. Set Name too, so the next run replaces it.
+	Keep bool
 }
 
 // Option changes the Config of the container started by Main or StartContainer.
@@ -86,6 +93,16 @@ func WithHost(host string) Option {
 // WithPort publishes the server on a fixed host port.
 func WithPort(port int) Option {
 	return func(c *Config) { c.Port = port }
+}
+
+// WithName names the container and removes an earlier container with that name first.
+func WithName(name string) Option {
+	return func(c *Config) { c.Name = name }
+}
+
+// WithKeep leaves the container running after the tests.
+func WithKeep() Option {
+	return func(c *Config) { c.Keep = true }
 }
 
 // withDefaults returns c with the defaults filled in.
@@ -127,7 +144,7 @@ func Main(m *testing.M, opts ...Option) int {
 		return 1
 	}
 	defer func() {
-		if err := c.Stop(ctx); err != nil {
+		if err := c.Close(ctx); err != nil {
 			log.Printf("mongotest: %v", err)
 		}
 	}()
@@ -144,6 +161,7 @@ type Container struct {
 
 	docker *client.Client
 	id     string
+	keep   bool
 }
 
 // StartContainer starts a container and waits until its healthcheck passes and the
@@ -159,14 +177,24 @@ func StartContainer(ctx context.Context, opts ...Option) (*Container, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create docker client: %w", err)
 	}
-	c := &Container{docker: docker}
+	c := &Container{docker: docker, keep: cfg.Keep}
 	if err := c.start(ctx, cfg); err != nil {
+		// A container that failed to start is removed even with Keep.
 		return nil, errors.Join(err, c.Stop(ctx))
 	}
 	return c, nil
 }
 
-// Stop kills the container and closes the Docker client.
+// Close ends the use of the container: it stops it unless Config.Keep is set,
+// and closes the Docker client.
+func (c *Container) Close(ctx context.Context) error {
+	if c.keep {
+		return c.closeClient()
+	}
+	return c.Stop(ctx)
+}
+
+// Stop kills the container, whatever Config.Keep says, and closes the Docker client.
 func (c *Container) Stop(ctx context.Context) error {
 	var err error
 	if c.id != "" {
@@ -175,10 +203,14 @@ func (c *Container) Stop(ctx context.Context) error {
 			err = fmt.Errorf("stop container: %w", stopErr)
 		}
 	}
-	if closeErr := c.docker.Close(); closeErr != nil {
-		err = errors.Join(err, fmt.Errorf("close docker client: %w", closeErr))
+	return errors.Join(err, c.closeClient())
+}
+
+func (c *Container) closeClient() error {
+	if err := c.docker.Close(); err != nil {
+		return fmt.Errorf("close docker client: %w", err)
 	}
-	return err
+	return nil
 }
 
 // start creates and starts the container and initiates the replica set; c.id is set once it runs.
@@ -220,7 +252,14 @@ func (c *Container) start(ctx context.Context, cfg Config) error {
 		bindIP = netip.IPv4Unspecified() // a host name: publish on all interfaces
 	}
 
+	if cfg.Name != "" {
+		if err := c.removeExisting(ctx, cfg.Name, cfg.StartupTimeout); err != nil {
+			return err
+		}
+	}
+
 	resp, err := c.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Name: cfg.Name,
 		Config: &container.Config{
 			Image:        image,
 			Cmd:          []string{"--replSet", replicaSet},
@@ -276,6 +315,33 @@ func (c *Container) ensureImage(ctx context.Context, image string) error {
 	}
 	if err := pull.Wait(ctx); err != nil {
 		return fmt.Errorf("pull image: %w", err)
+	}
+	return nil
+}
+
+// removeExisting removes the container with the given name, if there is one,
+// and waits until the name is free.
+func (c *Container) removeExisting(ctx context.Context, name string, timeout time.Duration) error {
+	_, err := c.docker.ContainerRemove(ctx, name, client.ContainerRemoveOptions{Force: true})
+	// A conflict means Docker is already removing it, e.g. after a stop with AutoRemove.
+	if err != nil && !errdefs.IsNotFound(err) && !errdefs.IsConflict(err) {
+		return fmt.Errorf("remove container %s: %w", name, err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err = poll(ctx, func() (bool, error) {
+		_, err := c.docker.ContainerInspect(ctx, name, client.ContainerInspectOptions{})
+		switch {
+		case err == nil:
+			return false, nil
+		case errdefs.IsNotFound(err):
+			return true, nil
+		}
+		return false, err
+	})
+	if err != nil {
+		return fmt.Errorf("remove container %s: %w", name, err)
 	}
 	return nil
 }

@@ -68,8 +68,7 @@ err := dep.AddFS(testdata)
 ### Testing against a real server
 
 The `mongotest` package runs the same test against the fake and against MongoDB
-in a Docker container. Without `-short`, `Main` starts the container (it needs a
-Docker socket); with `-short`, only the fake runs.
+in a Docker container, so you can check that the fake behaves like the server.
 
 ```go
 func TestMain(m *testing.M) { os.Exit(mongotest.Main(m)) }
@@ -83,25 +82,61 @@ func TestRepository(t *testing.T) {
 }
 ```
 
-`Main` and `StartContainer` take options; the defaults are `mongo:7` on
-`127.0.0.1` with a free port and a startup timeout of two minutes.
+`go test -short` runs only the fake. Without `-short`, `Main` starts a MongoDB
+container before the tests and stops it afterwards; `ForEach` then runs each
+test twice, as the subtests `fake` and `mongodb`. Docker is reached through the
+usual environment (`DOCKER_HOST`, ...) or the default socket.
+
+| Function | Description |
+| --- | --- |
+| `Main(m, opts...)` | For `TestMain`: starts the container unless `-short` is set, runs the tests, returns the exit code. |
+| `ForEach(t, test)` | Runs `test` against a new fake backend and, if `Main` started a container, a new MongoDB backend. |
+| `Backend.Insert(t, coll, docs)` | Adds a slice of structs, maps or `bson.D` to a collection; an empty slice creates it. |
+| `InsertExtJSON(t, b, coll, data)` | Adds Extended JSON documents, e.g. a fixture file. |
+| `Connect(t, b)` | Connects a client and returns the backend's database; disconnects when the test ends. |
+| `StartContainer(ctx, opts...)` | Starts a container without `Main`; stop it with `Close` or `Stop`. |
+
+Each backend has a database of its own, so tests do not share data. For checks
+that only apply to the fake, use a type assertion to `*mongotest.Fake`.
+
+#### Container options
+
+`Main` and `StartContainer` take options. Each one sets a field of
+`mongotest.Config`; unset fields keep their defaults.
+
+| Option | `Config` field | Default | Description |
+| --- | --- | --- | --- |
+| `WithImage(image)` | `Image` | `mongo:7` | Image to start, e.g. `mongo:8.0`. Pulled only if missing. |
+| `WithBuild(dir, dockerfile)` | `BuildDir`, `Dockerfile` | `Dockerfile` | Builds the image from the build context `dir` instead; `dockerfile` is relative to it. |
+| `WithStartupTimeout(d)` | `StartupTimeout` | 2 minutes | Time from starting the container until it accepts writes. Pulling or building the image does not count. |
+| `WithHost(host)` | `Host` | `127.0.0.1` | Address the port is published on and the URI connects to. A host name, e.g. of a remote Docker host, publishes on all interfaces. |
+| `WithPort(port)` | `Port` | a free port | Fixed host port. |
+| `WithName(name)` | `Name` | chosen by Docker | Container name. A container with this name from an earlier run is removed first. |
+| `WithKeep()` | `Keep` | off | Leaves the container running after the tests, e.g. to inspect the data. It is still removed if starting fails. |
+| `WithConfig(cfg)` | all | | Replaces the whole `Config`; options after it change single fields. |
 
 ```go
-mongotest.Main(m, mongotest.WithImage("mongo:8.0"))
-mongotest.Main(m, mongotest.WithBuild("testdata/mongo", "")) // builds testdata/mongo/Dockerfile
-mongotest.Main(m, mongotest.WithPort(27017), mongotest.WithStartupTimeout(5*time.Minute))
+// A newer server version on a fixed port.
+mongotest.Main(m, mongotest.WithImage("mongo:8.0"), mongotest.WithPort(27017))
+
+// An own image, built from testdata/mongo/Dockerfile.
+mongotest.Main(m, mongotest.WithBuild("testdata/mongo", ""))
+
+// Keep the container for debugging; the next run replaces it.
+mongotest.Main(m, mongotest.WithName("myapp-mongo"), mongotest.WithKeep())
+
+// All settings at once.
 mongotest.Main(m, mongotest.WithConfig(mongotest.Config{Image: "mongo:8.0", Host: "docker"}))
 ```
 
-`WithHost` sets the address the port is published on and the URI connects to;
-a host name publishes the port on all interfaces. A custom image must, like the
-official ones, accept `mongod` flags as arguments. If it defines no healthcheck,
-it must contain `mongosh`, which the default healthcheck uses. The replica set
-needed for transactions is initiated once the healthcheck passes.
+The container is a single-node replica set, so transactions work, and keeps its
+data in memory. Docker removes it once it stops.
 
-Each backend gets a database of its own. Use `mongotest.InsertExtJSON` for
-Extended JSON fixtures, and a type assertion to `*mongotest.Fake` for checks
-that only apply to the fake.
+A custom image must, like the official ones, accept `mongod` flags as arguments.
+If it defines a healthcheck, `Main` waits for that one; otherwise the image
+needs `mongosh`, which the default healthcheck uses. The replica set is
+initiated after the healthcheck passes, so a healthcheck of your own must not
+wait for it.
 
 ### Data format
 
