@@ -42,6 +42,21 @@ type Backend interface {
 // e.g. to set a registry or BSON options. It must not change how the client connects.
 type ClientOpts func(opts *options.ClientOptions) (*options.ClientOptions, error)
 
+// ClientOptsFunc matches ClientOpts and any function type of your own with the same signature.
+type ClientOptsFunc interface {
+	~func(*options.ClientOptions) (*options.ClientOptions, error)
+}
+
+// ToClientOpts converts a slice of such functions, e.g. of your own ClientOpts type,
+// for NewFake and NewMongo; Go does not convert slices of different element types.
+func ToClientOpts[F ClientOptsFunc](fns []F) []ClientOpts {
+	out := make([]ClientOpts, len(fns))
+	for i, fn := range fns {
+		out[i] = ClientOpts(fn)
+	}
+	return out
+}
+
 // InsertExtJSON inserts Extended JSON documents (an array or one object per line) into b.
 func InsertExtJSON(t testing.TB, b Backend, collection string, data []byte) {
 	t.Helper()

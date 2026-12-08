@@ -106,10 +106,14 @@ func TestClientOptions(t *testing.T) {
 	type item struct {
 		Name string `json:"n"`
 	}
-	jsonTags := func(o *options.ClientOptions) (*options.ClientOptions, error) {
+	// A function type of the caller's own, as an application package would declare it.
+	type ownClientOpts func(*options.ClientOptions) (*options.ClientOptions, error)
+	own := []ownClientOpts{func(o *options.ClientOptions) (*options.ClientOptions, error) {
 		return o.SetBSONOptions(&options.BSONOptions{UseJSONStructTags: true}), nil
-	}
-	b := mongotest.NewFake(t, jsonTags)
+	}}
+	_ = mongotest.WithClientOptions(own...) // accepts the own type, too
+
+	b := mongotest.NewFake(t, mongotest.ToClientOpts(own)...)
 	b.Insert(t, "items", []item{{"a"}})
 
 	var got item

@@ -113,8 +113,11 @@ func WithKeep() Option {
 //	mongotest.WithClientOptions(func(o *options.ClientOptions) (*options.ClientOptions, error) {
 //		return o.SetBSONOptions(&options.BSONOptions{UseJSONStructTags: true}), nil
 //	})
-func WithClientOptions(clientOpts ...ClientOpts) Option {
-	return func(c *Config) { c.ClientOptions = append(c.ClientOptions, clientOpts...) }
+//
+// The functions may be of any type matching ClientOptsFunc, e.g. a ClientOpts type of your own.
+func WithClientOptions[F ClientOptsFunc](clientOpts ...F) Option {
+	converted := ToClientOpts(clientOpts)
+	return func(c *Config) { c.ClientOptions = append(c.ClientOptions, converted...) }
 }
 
 // newConfig applies opts to an empty Config and fills in the defaults.
